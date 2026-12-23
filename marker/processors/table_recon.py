@@ -17,6 +17,8 @@ from collections import Counter, defaultdict
 from html import escape
 from statistics import median
 
+from marker.processors.card_grid import reconstruct_card_grid
+
 MIN_CELLS_PER_ROW = 2  # a "data row" has >= this many tokens (2 supports two-column tables; the judge filters degenerate grids)
 MIN_TABLE_ROWS = 3  # need at least this many data rows to treat it as a table
 GAP_MIN_PT = 2.5  # projection: gaps narrower than this don't separate columns
@@ -417,6 +419,10 @@ def reconstruct_table_html(lines):
     """
     if not lines or not _garble_ok(lines):
         return None
+
+    card_grid = reconstruct_card_grid(lines)
+    if card_grid:
+        return card_grid, 1.0
 
     first_data_y = _find_header_band(lines)
     if first_data_y is None:
