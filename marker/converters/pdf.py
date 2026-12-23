@@ -22,6 +22,7 @@ from marker.builders.structure import StructureBuilder
 from marker.converters import BaseConverter
 from marker.processors.blockquote import BlockquoteProcessor
 from marker.processors.code import CodeProcessor
+from marker.processors.color_chart import ColorChartProcessor
 from marker.processors.debug import DebugProcessor
 from marker.processors.document_toc import DocumentTOCProcessor
 from marker.processors.equation import EquationProcessor
@@ -99,6 +100,7 @@ class PdfConverter(BaseConverter):
         LLMFormProcessor,
         TextProcessor,
         LLMComplexRegionProcessor,
+        ColorChartProcessor,
         LLMImageDescriptionProcessor,
         LLMEquationProcessor,
         LLMHandwritingProcessor,
