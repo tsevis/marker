@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from marker.image_export import ImageExportSettings, scaled_image_size
+from marker_ocr_server import OcrServer
 from marker_textlayer import TextLayerReport, inspect_text_layer
 
 ROOT = Path(__file__).parent
@@ -27,6 +28,9 @@ TQDM_RE = re.compile(r"^(?P<desc>.+?):\s+(?P<pct>\d+)%\|.*?\|\s*(?P<cur>\d+)/(?P
 DONE_RE = re.compile(r"Saved markdown to (?P<path>.+)$")
 
 MUTED = "#6b7280"
+RUNNING = "#15803d"
+SERVER_POLL_MS = 2000
+SERVER_ACTION_POLL_MS = 200
 SKIP_OCR_LABEL = "Skip OCR and use the PDF's own text (faster)"
 BATCH_SKIP_OCR_LABEL = "Skip OCR for PDFs that have their own text (faster)"
 GLYPHS = {"pending": "•", "running": "▶", "done": "✓", "failed": "✗", "cancelled": "—"}
@@ -105,12 +109,15 @@ class MarkerWorker:
     lines over stdin/stdout.
     """
 
-    def __init__(self):
+    def __init__(self, server: OcrServer | None = None):
+        self.server = server or OcrServer()
         self.proc: subprocess.Popen | None = None
         self.device = "?"
         self.emit: Callable[[str, object], None] = lambda kind, payload: None
         self.tail: list[str] = []  # rolling stderr tail, for error reports
         self.lock = threading.Lock()
+        self.stop_lock = threading.Lock()  # stop() is called from several threads
+        self.servers_before: frozenset[int] = frozenset()
 
     @property
     def alive(self) -> bool:
@@ -123,6 +130,8 @@ class MarkerWorker:
         if not WORKER_SCRIPT.exists():
             return False, f"Worker script missing: {WORKER_SCRIPT}"
 
+        self.stop()  # a worker that crashed may have left its OCR server
+        self.servers_before = self.server.pids()
         python = str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
         self.tail = []
         self.proc = subprocess.Popen(
@@ -217,14 +226,26 @@ class MarkerWorker:
                 self.emit("status", "Finalizing…")
 
     def stop(self) -> None:
-        """Kill the worker; the next conversion transparently starts a new one."""
-        if self.alive:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        self.proc = None
+        """Kill the worker; the next conversion transparently starts a new one.
+
+        The OCR server it started runs in its own session and would outlive it,
+        so that is stopped too. A server it merely attached to is left alone.
+        """
+        with self.stop_lock:
+            proc, self.proc = self.proc, None
+            if proc is None:
+                return
+            if proc.poll() is None:
+                servers = self.server.started_by(proc.pid)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            else:
+                servers = self.server.abandoned(self.servers_before)
+            if servers:
+                self.server.stop(servers)
 
 
 class OutputPicker(ttk.Frame):
@@ -777,13 +798,89 @@ class BatchTab(ttk.Frame):
             messagebox.showerror("Some conversions failed", f"{failed} file(s) failed:\n\n{names}")
 
 
+class OcrServerBar(ttk.Frame):
+    """Shows whether marker's llama-server is running, with a button to switch it."""
+
+    def __init__(self, parent, app: "App"):
+        super().__init__(parent)
+        self.app = app
+        self.running = False
+        self.action: threading.Thread | None = None
+        self.error = ""
+        self.label = ttk.Label(self)
+        self.label.pack(side="left")
+        self.button = ttk.Button(self, command=self.toggle)
+        self.button.pack(side="right")
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Redraw from the live process list, then schedule the next look."""
+        if self.action is not None and self.action.is_alive():
+            self.after(SERVER_ACTION_POLL_MS, self.refresh)
+            return
+        if self.action is not None:
+            self.action = None
+            self.app.release_worker()
+        self.running = self.app.server.running
+        self.label.config(
+            text="● OCR server: running" if self.running else "○ OCR server: stopped",
+            foreground=RUNNING if self.running else MUTED,
+        )
+        self.button.config(
+            text="Stop server" if self.running else "Start server",
+            state="disabled" if self.app.busy else "normal",
+        )
+        self.after(SERVER_POLL_MS, self.refresh)
+        if self.error:
+            error, self.error = self.error, ""
+            messagebox.showerror("Could not start the OCR server", error)
+
+    def toggle(self) -> None:
+        if self.action is not None or not self.app.claim_worker():
+            return
+        stopping = self.running
+        if stopping and not self._may_stop():
+            self.app.release_worker()
+            return
+        self.label.config(
+            text="◌ OCR server: stopping…" if stopping else "◌ OCR server: starting…",
+            foreground=MUTED,
+        )
+        self.button.config(state="disabled")
+        self.action = threading.Thread(
+            target=self._stop if stopping else self._start, daemon=True
+        )
+        self.action.start()
+
+    def _may_stop(self) -> bool:
+        """Ask before stopping a server that another program is using."""
+        proc = self.app.worker.proc
+        if not self.app.server.used_elsewhere(proc.pid if proc else None):
+            return True
+        return messagebox.askyesno(
+            "Stop the OCR server?",
+            "Another program started this server and may be converting with it. "
+            "Stop it anyway?",
+        )
+
+    def _start(self) -> None:
+        self.error = self.app.server.start()
+
+    def _stop(self) -> None:
+        # The worker remembers the server's address, so it has to go first; the
+        # next conversion starts a new one.
+        self.app.worker.stop()
+        self.app.server.stop()
+
+
 class App(tk.Tk):
     def __init__(self, settings_path: Path = SETTINGS_FILE):
         super().__init__()
         self.title("PDF → Markdown with Marker")
         self.minsize(720, 640)
         self.busy = False  # one conversion at a time — the worker is single-threaded
-        self.worker = MarkerWorker()
+        self.server = OcrServer()
+        self.worker = MarkerWorker(self.server)
         self.settings_path = settings_path
         self.image_settings, load_warning = load_image_settings(settings_path)
         self.export_summary = tk.StringVar(value=self.image_settings.summary())
@@ -798,8 +895,9 @@ class App(tk.Tk):
 
         ttk.Label(self, textvariable=self.export_summary).pack(anchor="w", padx=16, pady=(8, 0))
         ttk.Label(self, text=self._tuning_summary(), foreground=MUTED).pack(
-            anchor="w", padx=16, pady=(6, 10)
+            anchor="w", padx=16, pady=(6, 0)
         )
+        OcrServerBar(self, self).pack(fill="x", padx=16, pady=(6, 10))
         self.protocol("WM_DELETE_WINDOW", self.close)
 
     @staticmethod
@@ -819,7 +917,7 @@ class App(tk.Tk):
             messagebox.showerror("Error", f"Worker script not found at:\n{WORKER_SCRIPT}")
             return False
         if self.busy:
-            messagebox.showinfo("Busy", "A conversion is already running. Wait for it to finish.")
+            messagebox.showinfo("Busy", "Marker is busy. Wait for the current task to finish.")
             return False
         self.busy = True
         return True
@@ -828,8 +926,9 @@ class App(tk.Tk):
         self.busy = False
 
     def close(self) -> None:
-        """Tear down the model process before the window goes away."""
+        """Tear down the model processes before the window goes away."""
         self.worker.stop()
+        self.server.close()
         self.destroy()
 
 
