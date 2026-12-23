@@ -49,6 +49,8 @@ class BaseRenderer:
         # Retain at most one additional export page, even in large documents.
         self._export_page = None
         self._export_image = None
+        # The page whose high-res image was rendered only to crop pictures from.
+        self._cropped_page = None
 
         self.block_config = {
             "keep_pageheader_in_output": self.keep_pageheader_in_output,
@@ -60,9 +62,24 @@ class BaseRenderer:
         # Children are in reading order
         raise NotImplementedError
 
+    def _release_previous_page(self, page):
+        """Drop the high-res image of the last page cropped, if it can be redone.
+
+        It is rendered on demand and cached on the page; without this, a document
+        with a picture on every page would hold them all until the end.
+        """
+        previous = self._cropped_page
+        if previous is page:
+            return
+        if previous is not None:
+            previous.highres_image = None
+        rendered_here = page.highres_image is None and page._highres_loader is not None
+        self._cropped_page = page if rendered_here else None
+
     def extract_image(self, document: Document, image_id, to_base64=False):
         image_block = document.get_block(image_id)
         page = document.get_page(image_block.page_id)
+        self._release_previous_page(page)
         if page._export_loader is not None:
             if self._export_page is not page:
                 self._export_image = None
